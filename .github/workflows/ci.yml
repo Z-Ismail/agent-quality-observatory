@@ -40,6 +40,11 @@ jobs:
         run: make up
       - name: Smoke test
         run: make smoke
+      - name: Collector export counters on failure
+        if: failure()
+        run: >
+          docker compose exec -T prometheus wget -qO- http://otel-collector:8888/metrics
+          | grep -E '^otelcol_(receiver_accepted|receiver_refused|exporter_sent|exporter_send_failed|processor_tail_sampling)' || true
       - name: Logs on failure
         if: failure()
         run: docker compose logs --tail=200

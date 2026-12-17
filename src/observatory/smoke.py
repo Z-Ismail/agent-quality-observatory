@@ -11,6 +11,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -52,27 +53,30 @@ def send_synthetic_run(otlp_endpoint: str) -> str:
     return trace_id
 
 
-def fetch_trace(client: httpx.Client, trace_id: str) -> dict[str, Any] | None:
-    resp = client.get(f"/api/public/traces/{trace_id}")
-    if resp.status_code == 404:
-        return None
+def fetch_observations(client: httpx.Client, trace_id: str, since: str) -> list[dict[str, Any]]:
+    """Read a trace's observations through the v2 Observations API, which shows data ingested
+    with `x-langfuse-ingestion-version: 4` in real time (the legacy traces API can lag)."""
+    resp = client.get("/api/public/v2/observations", params={
+        "traceId": trace_id, "fields": "core,basic,io", "limit": 100, "fromStartTime": since,
+    })
     resp.raise_for_status()
-    data: dict[str, Any] = resp.json()
+    data: list[dict[str, Any]] = resp.json().get("data") or []
     return data
 
 
-def run(otlp_endpoint: str, langfuse_url: str, public_key: str, secret_key: str,
+def run(otlp_endpoint: str, langfuse_url: str, project_id: str, secret_key: str,
         timeout_s: float = 90.0) -> SmokeResult:
     start = time.monotonic()
+    since = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
     trace_id = send_synthetic_run(otlp_endpoint)
-    with httpx.Client(base_url=langfuse_url, auth=(public_key, secret_key), timeout=10) as client:
+    headers = {"Authorization": f"Bearer {secret_key}", "langfuse-project-id": project_id}
+    with httpx.Client(base_url=langfuse_url, headers=headers, timeout=10) as client:
         while time.monotonic() - start < timeout_s:
-            data = fetch_trace(client, trace_id)
-            observations = (data or {}).get("observations") or []
+            observations = fetch_observations(client, trace_id, since)
             # The collector waits for the whole trace before sampling, so all three spans
             # arrive together; wait until they are all there.
-            if data is not None and len(observations) >= 3:
-                blob = json.dumps(data)
+            if len(observations) >= 3:
+                blob = json.dumps(observations)
                 leaked = [v for v in (PLANTED_EMAIL, PLANTED_CARD) if v in blob]
                 return SmokeResult(trace_id, True, round(time.monotonic() - start, 1), leaked,
                                    len(observations))

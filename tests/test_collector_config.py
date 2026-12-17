@@ -64,7 +64,7 @@ def test_spans_are_redacted_before_metrics_and_storage() -> None:
     pipelines = CONFIG["service"]["pipelines"]
     ingest = pipelines["traces/ingest"]
     assert ingest["processors"] == ["memory_limiter", "redaction/pii"]
-    assert set(ingest["exporters"]) == {"spanmetrics", "forward"}
+    assert set(ingest["exporters"]) == {"span_metrics", "forward"}
     assert pipelines["traces/store"]["receivers"] == ["forward"]
     assert "tail_sampling" in pipelines["traces/store"]["processors"]
 

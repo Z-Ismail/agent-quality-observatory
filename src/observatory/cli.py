@@ -19,7 +19,7 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     env = envfile.parse((Path.cwd() / ".env").read_text())
     langfuse = f"http://localhost:{env.get('LANGFUSE_PORT', '3300')}"
     otlp = f"http://localhost:{env.get('OTLP_HTTP_PORT', '4318')}"
-    result = smoke.run(otlp, langfuse, env["LANGFUSE_PUBLIC_KEY"], env["LANGFUSE_SECRET_KEY"],
+    result = smoke.run(otlp, langfuse, env["LANGFUSE_PROJECT_ID"], env["LANGFUSE_SECRET_KEY"],
                        timeout_s=args.timeout)
     if not result.found:
         print(f"FAIL: trace {result.trace_id} not in Langfuse after {result.seconds}s")

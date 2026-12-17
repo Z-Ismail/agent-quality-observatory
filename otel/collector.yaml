@@ -84,7 +84,7 @@ processors:
 
 connectors:
   forward:
-  spanmetrics:
+  span_metrics:
     histogram:
       explicit:
         buckets: [100ms, 250ms, 500ms, 1s, 2s, 5s, 10s, 30s, 60s, 120s]
@@ -98,7 +98,7 @@ connectors:
     metrics_flush_interval: 15s
 
 exporters:
-  otlphttp/langfuse:
+  otlp_http/langfuse:
     endpoint: ${env:LANGFUSE_OTLP_ENDPOINT}
     headers:
       Authorization: "Bearer ${env:LANGFUSE_SECRET_KEY}"
@@ -135,11 +135,11 @@ service:
     traces/ingest:
       receivers: [otlp]
       processors: [memory_limiter, redaction/pii]
-      exporters: [spanmetrics, forward]
+      exporters: [span_metrics, forward]
     traces/store:
       receivers: [forward]
       processors: [tail_sampling, batch]
-      exporters: [otlphttp/langfuse]
+      exporters: [otlp_http/langfuse]
     metrics/spans:
-      receivers: [spanmetrics]
+      receivers: [span_metrics]
       exporters: [prometheus]
