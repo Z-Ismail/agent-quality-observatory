@@ -78,6 +78,9 @@ services:
     environment:
       <<: *langfuse-env
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?run make env}
+      # Docker sets HOSTNAME to the container id, and Next.js binds to it; listen everywhere so
+      # the health check can use 127.0.0.1.
+      HOSTNAME: 0.0.0.0
       # Headless first run: one org, one project, one user, fixed API keys (from .env).
       LANGFUSE_INIT_ORG_ID: observatory
       LANGFUSE_INIT_ORG_NAME: Observatory
@@ -89,7 +92,8 @@ services:
       LANGFUSE_INIT_USER_NAME: admin
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_USER_PASSWORD:?run make env}
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://$(hostname):3000/api/public/health || exit 1"]
+      # The image has no wget, curl or hostname; node is always there.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/public/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 5s
       timeout: 5s
       retries: 60
