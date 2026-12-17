@@ -1,46 +1,52 @@
 # Tenants: connecting an agent
 
-An agent joins the observatory by sending OpenTelemetry traces to the collector
-(`http://localhost:4318` once `make up` has run). The observatory needs nothing from it beyond the
-GenAI conventions plus a few `observatory.*` attributes:
+The tenant apps are not changed to join the observatory (ADR 0005). Each one already calls the
+Anthropic Messages API through the official SDK, and the SDK reads `ANTHROPIC_BASE_URL`. Pointing
+that at the tracing gateway is the whole integration:
 
-| Attribute | On | Meaning |
+```bash
+make up                                                     # the stack
+uv run observatory gateway --tenant pipetrace --upstream ollama --model-map '*=qwen3:8b'
+# in the tenant's shell:
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4100
+```
+
+What the gateway records, per run:
+
+| Span | From | Attributes |
 | --- | --- | --- |
-| `observatory.app_version` | agent span | What releases are compared by (a prompt version, a model experiment) |
-| `observatory.outcome` | agent span | How the run ended; `rejected` is always kept by the sampler |
-| `observatory.confidence` | agent span | The agent's own confidence, 0 to 1; low values are always kept |
-| `observatory.golden.*` | a parent span | Ground truth when the run is an evaluation case: case id, pass or fail |
+| `invoke_agent <tenant>` | calls that share a system prompt and first message; ends after `--idle` seconds | `observatory.app_version`, tokens, models, `observatory.outcome`, `observatory.confidence` when the final answer is JSON with a `confidence` field |
+| `chat <model>` | each Messages call | GenAI request/response model, tokens, finish reason, input and output messages |
+| `execute_tool <name>` | from the response that asked for a tool to the request that returns its `tool_result` | arguments, result, error status when `is_error` is set |
 
-Tracing must be off unless configured, and must fail open (ADR 0003).
+With `--upstream ollama` the run costs nothing, and requests for structured output
+(`messages.parse`), which Ollama doesn't support, are answered through a forced answer tool with a
+schema check and up to three attempts. With `--upstream anthropic` calls go to Anthropic unchanged,
+using the tenant's own key.
+
+What the gateway can't see: anything that never reaches the model, such as an agent's internal
+graph nodes or rule-based fast paths that skip the model. Ground truth (which evaluation case a run
+was, and whether it passed) is joined afterwards from each tenant's own evaluation report.
 
 ## PipeTrace
 
-Tracing and local models: [PipeTrace pull request 1](https://github.com/Z-Ismail/pipetrace/pull/1)
-(`src/pipetrace/telemetry.py`). Traffic comes from its 547-case evaluation set of planted pipeline
-failures, each with a known root cause.
+Traffic comes from its 547-case evaluation set of planted pipeline failures, each with a known root
+cause. Its Haiku-then-Sonnet setup maps onto local models with `--model-map`.
 
 ```bash
-uv sync --all-extras
-export PIPETRACE_OTEL_ENDPOINT=http://localhost:4318
-export PIPETRACE_LLM_BASE_URL=http://localhost:11434      # Ollama: free
-export PIPETRACE_LLM_MODEL=qwen3:8b PIPETRACE_LLM_STRONG_MODEL=
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4100 ANTHROPIC_API_KEY=local
 uv run pipetrace eval --diagnoser agent --split dev --per-breaker 6
 ```
 
-Recorded runs of the real Claude models replay for free with `--replay evals/recordings/...`,
-and are traced too, which gives real-model traces at no cost.
-
 ## nexus
 
-Tracing and local models: [nexus pull request 7](https://github.com/Z-Ismail/nexus/pull/7)
-(`src/nexus/agent/telemetry.py`). Traffic comes from its 41-question golden suite, scored against
-the synthetic company's planted truths.
+Traffic comes from its 41-question golden suite, scored against the synthetic company's planted
+truths (results in `evals/last_run.json`).
 
 ```bash
-uv sync --extra observability
-export NEXUS_OTEL_ENDPOINT=http://localhost:4318
-export NEXUS_ANTHROPIC_BASE_URL=http://localhost:11434     # Ollama: free
-uv run python -m evals.golden --model qwen3:8b --repeat 3
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4100 NEXUS_ANTHROPIC_API_KEY=local
+uv run python -m evals.golden
 ```
 
-Both pull requests wait for review, so neither tenant is connected on its `main` branch yet.
+nexus's own cost figures assume Claude prices whatever the gateway routes to, so the observatory
+takes cost from the gateway's token counts, not from the tenant.

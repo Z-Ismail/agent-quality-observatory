@@ -17,7 +17,8 @@ Early. Built so far (milestone 1 of 5):
 - [x] Collector config: personal data masked before storage; tail sampling that keeps every error, low-confidence and rejected run
 - [x] Fail-open tracing helpers using the OpenTelemetry GenAI conventions
 - [x] An end-to-end smoke test: a synthetic agent run must reach Langfuse with planted personal data masked
-- [ ] Instrumentation in PipeTrace and nexus, and a traffic generator (milestone 2)
+- [x] A tracing gateway that observes unmodified agents through `ANTHROPIC_BASE_URL`, with local models via Ollama
+- [ ] Real traffic from PipeTrace and nexus through the gateway (milestone 2)
 - [ ] Deterministic checks and LLM judges calibrated against human labels (milestone 3)
 - [ ] Sequential regression detection, planted regressions and a CI release gate (milestone 4)
 - [ ] Dashboards, failure drills and benchmarks (milestone 5)
@@ -39,6 +40,7 @@ Diagrams: [docs/architecture](docs/architecture/README.md). Targets and non-goal
 - [0002 Redact and sample in the collector](docs/adr/0002-redact-and-sample-in-the-collector.md)
 - [0003 Telemetry fails open](docs/adr/0003-fail-open-telemetry.md)
 - [0004 Local models for bulk work](docs/adr/0004-local-models-for-bulk-work.md)
+- [0005 Trace tenants from outside, through a gateway](docs/adr/0005-trace-tenants-from-outside.md)
 
 ## Run it yourself
 
