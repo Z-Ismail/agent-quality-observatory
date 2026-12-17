@@ -27,6 +27,9 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     if result.pii_leaked:
         print(f"FAIL: trace {result.trace_id} stored unmasked values: {result.pii_leaked}")
         return 1
+    if not result.input_masked:
+        print(f"FAIL: trace {result.trace_id} has no masked prompt text; was the input stored?")
+        return 1
     print(f"OK: trace {result.trace_id} stored with {result.observation_count} observations, "
           f"personal data masked, {result.seconds}s end to end")
     print(f"    {langfuse}/project/{env.get('LANGFUSE_PROJECT_ID', 'agents')}"

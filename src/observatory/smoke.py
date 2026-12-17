@@ -29,6 +29,9 @@ class SmokeResult:
     seconds: float
     pii_leaked: list[str]
     observation_count: int
+    # True when the prompt text itself was stored, with the planted values masked. Guards
+    # against a false pass where nothing leaks only because the input was never stored.
+    input_masked: bool = False
 
 
 def send_synthetic_run(otlp_endpoint: str) -> str:
@@ -78,7 +81,9 @@ def run(otlp_endpoint: str, langfuse_url: str, project_id: str, secret_key: str,
             if len(observations) >= 3:
                 blob = json.dumps(observations)
                 leaked = [v for v in (PLANTED_EMAIL, PLANTED_CARD) if v in blob]
+                inputs = " ".join(str(o.get("input") or "") for o in observations)
+                masked = "Refund the order" in inputs and "****" in inputs
                 return SmokeResult(trace_id, True, round(time.monotonic() - start, 1), leaked,
-                                   len(observations))
+                                   len(observations), masked)
             time.sleep(2)
     return SmokeResult(trace_id, False, round(time.monotonic() - start, 1), [], 0)

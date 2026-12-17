@@ -16,3 +16,4 @@ def test_synthetic_run_reaches_langfuse_redacted() -> None:
     assert result.found, f"trace {result.trace_id} never arrived"
     assert result.observation_count >= 3
     assert result.pii_leaked == []
+    assert result.input_masked
