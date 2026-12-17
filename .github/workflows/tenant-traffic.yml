@@ -1,0 +1,123 @@
+name: Tenant traffic
+
+# Runs PipeTrace's and nexus's own evaluation suites, unmodified, through the tracing gateway
+# on a free local model, and checks the runs arrive in Langfuse. Both tenant repos are private:
+# they are read with TENANTS_TOKEN, a fine-grained token with read-only Contents access to
+# Z-Ismail/pipetrace and Z-Ismail/nexus. Run by hand only, so the secret never meets a fork.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model behind both gateways
+        default: qwen3:4b
+      per_breaker:
+        description: PipeTrace cases per failure type (dev split; 11 types)
+        default: "1"
+      nexus_limit:
+        description: nexus golden questions to ask (of 41)
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  traffic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      MODEL: ${{ inputs.model }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: Z-Ismail/pipetrace
+          token: ${{ secrets.TENANTS_TOKEN }}
+          path: tenants/pipetrace
+      - uses: actions/checkout@v7
+        with:
+          repository: Z-Ismail/nexus
+          token: ${{ secrets.TENANTS_TOKEN }}
+          path: tenants/nexus
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+
+      - name: Start Ollama and pull the model
+        run: |
+          docker run -d --name ollama -p 127.0.0.1:11434:11434 ollama/ollama:0.40.23
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:11434/api/version && break; sleep 1; done
+          docker exec ollama ollama pull "$MODEL"
+      - name: Start the stack (keep every trace)
+        run: |
+          make env
+          sed -i 's/^SAMPLE_PERCENT=.*/SAMPLE_PERCENT=100/' .env
+          make up
+      - name: Start one gateway per tenant
+        run: |
+          start() {
+            nohup uv run observatory gateway --tenant "$1" --port "$2" --upstream ollama \
+              --model-map "*=$MODEL" --idle 15 \
+              --app-version "$(git -C "tenants/$1" rev-parse --short HEAD)" > "gateway-$1.log" 2>&1 &
+          }
+          start pipetrace 4100
+          start nexus 4101
+          for p in 4100 4101; do
+            for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$p/health" && break; sleep 1; done
+          done
+          echo "SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: PipeTrace evaluation (dev split)
+        working-directory: tenants/pipetrace
+        env:
+          ANTHROPIC_BASE_URL: http://127.0.0.1:4100
+          ANTHROPIC_API_KEY: local
+        run: |
+          set -o pipefail
+          docker compose up -d --wait postgres
+          uv sync --all-extras
+          # --max-usd: PipeTrace prices tokens as Claude; nothing is billed on a local model
+          start=$SECONDS; uv run pipetrace eval --diagnoser agent \
+            --split dev --per-breaker "${{ inputs.per_breaker }}" --workers 2 --max-usd 1000 \
+            2>&1 | tee ../../pipetrace-eval.txt
+          echo "pipetrace eval took $((SECONDS - start))s" | tee -a ../../pipetrace-eval.txt
+
+      - name: nexus golden suite
+        working-directory: tenants/nexus
+        env:
+          ANTHROPIC_BASE_URL: http://127.0.0.1:4101
+          NEXUS_ANTHROPIC_API_KEY: local
+          NEXUS_DB_HOST: localhost
+          NEXUS_DB_PORT: "55433"
+        run: |
+          set -o pipefail
+          docker run -d --name nexus-db -p 127.0.0.1:55433:5432 -e POSTGRES_DB=nexus \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres postgres:16
+          for i in $(seq 1 30); do docker exec nexus-db pg_isready -U postgres && break; sleep 1; done
+          uv sync --frozen
+          uv run nexus migrate && uv run nexus seed
+          (cd dbt && uv run dbt build --profiles-dir . > /dev/null)
+          start=$SECONDS; uv run python -m evals.golden \
+            --limit "${{ inputs.nexus_limit }}" 2>&1 | tee ../../nexus-golden.txt
+          echo "nexus golden took $((SECONDS - start))s" | tee -a ../../nexus-golden.txt
+
+      - name: Find the runs in Langfuse
+        if: always()
+        run: |
+          sleep 30   # let the gateways close idle runs and the collector's tail sampler decide
+          uv run python scripts/langfuse_counts.py --since "$SINCE" \
+            --tenant pipetrace --tenant nexus | tee counts.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Model: $MODEL"
+            for f in counts.txt pipetrace-eval.txt nexus-golden.txt; do
+              echo "#### $f"; echo '```'; tail -n 40 "$f" 2>/dev/null; echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Diagnostics
+        if: failure()
+        run: |
+          tail -n 50 gateway-*.log
+          docker compose logs --tail 50 otel-collector
+      - if: always()
+        run: make nuke

@@ -50,3 +50,12 @@ uv run python -m evals.golden
 
 nexus's own cost figures assume Claude prices whatever the gateway routes to, so the observatory
 takes cost from the gateway's token counts, not from the tenant.
+
+## Running both suites in CI
+
+The `Tenant traffic` workflow (run by hand from the Actions tab) checks out both tenants, starts
+Ollama and the stack, runs each tenant's own evaluation through its own gateway and counts the
+runs that reached Langfuse. It needs one repository secret, `TENANTS_TOKEN`: a fine-grained
+GitHub token with read-only Contents access to the two tenant repositories. The job log of a
+public repository is public, so only the suites' printed summaries are shown there, never
+reports or code.
