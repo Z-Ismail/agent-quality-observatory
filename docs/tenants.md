@@ -15,7 +15,7 @@ Tracing must be off unless configured, and must fail open (ADR 0003).
 
 ## PipeTrace
 
-Tracing and local models: [PipeTrace pull request](https://github.com/Z-Ismail/pipetrace/pulls)
+Tracing and local models: [PipeTrace pull request 1](https://github.com/Z-Ismail/pipetrace/pull/1)
 (`src/pipetrace/telemetry.py`). Traffic comes from its 547-case evaluation set of planted pipeline
 failures, each with a known root cause.
 
