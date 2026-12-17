@@ -97,7 +97,8 @@ def main() -> int:
         failures.append("no agent span")
     if sum(n.startswith("chat ") for n in names) < 2:
         failures.append("fewer than two chat spans")
-    if "execute_tool order_status" not in names:
+    # Langfuse names tool observations after the tool itself
+    if not {"execute_tool order_status", "order_status"} & set(names):
         failures.append("no tool span (did the model call the tool?)")
     for failure in failures:
         print("FAIL:", failure)
