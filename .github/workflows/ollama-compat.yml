@@ -1,0 +1,36 @@
+name: Ollama compatibility
+
+# Which parts of the Anthropic Messages API that the tenant agents use does Ollama accept?
+# Run by hand; results are printed in the job log and summary.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model to test
+        default: qwen3:1.7b
+  push:
+    branches: [main]
+    paths: [scripts/ollama_compat.py, .github/workflows/ollama-compat.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MODEL: ${{ inputs.model || 'qwen3:1.7b' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: Start Ollama and pull the model
+        run: |
+          docker run -d --name ollama -p 127.0.0.1:11434:11434 ollama/ollama:0.40.23
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:11434/api/version && break; sleep 1; done
+          docker exec ollama ollama pull "$MODEL"
+      - name: Check each API feature
+        run: |
+          uv run python scripts/ollama_compat.py --model "$MODEL" | tee result.txt
+          { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
