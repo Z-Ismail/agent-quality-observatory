@@ -1,0 +1,229 @@
+# The whole observatory on one machine: `make up` starts it, `make down` stops it.
+#
+#   apps (PipeTrace, nexus) --OTLP--> otel-collector --redacted, tail-sampled--> Langfuse
+#                                          \--span metrics--> Prometheus --> Grafana
+#
+# Langfuse's own services (web, worker, Postgres, ClickHouse, Redis, MinIO) follow the upstream
+# self-hosting compose file, trimmed to what the observatory uses. Only the Langfuse UI, the
+# collector's OTLP ports and Grafana are published, all on 127.0.0.1. Secrets come from .env,
+# which `make env` generates; there are no default passwords in this file.
+
+x-langfuse-env: &langfuse-env
+  NEXTAUTH_URL: http://localhost:${LANGFUSE_PORT:-3300}
+  DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?run make env}@postgres:5432/postgres
+  SALT: ${LANGFUSE_SALT:?run make env}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:?run make env}
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?run make env}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_PASSWORD:?run make env}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_PASSWORD:?run make env}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ${REDIS_PASSWORD:?run make env}
+
+x-langfuse-depends: &langfuse-depends
+  postgres:
+    condition: service_healthy
+  minio-init:
+    condition: service_completed_successfully
+  redis:
+    condition: service_healthy
+  clickhouse:
+    condition: service_healthy
+
+services:
+  # --- Telemetry pipeline -----------------------------------------------------------------
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:${OTELCOL_TAG:-0.160.0}
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/collector.yaml"]
+    volumes:
+      - ./otel/collector.yaml:/etc/otelcol/collector.yaml:ro
+    environment:
+      LANGFUSE_OTLP_ENDPOINT: http://langfuse-web:3000/api/public/otel
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?run make env}
+      LANGFUSE_PROJECT_ID: ${LANGFUSE_PROJECT_ID:?run make env}
+      SAMPLE_PERCENT: ${SAMPLE_PERCENT:-25}
+      LOW_CONFIDENCE_BELOW: ${LOW_CONFIDENCE_BELOW:-0.6}
+    ports:
+      - 127.0.0.1:${OTLP_GRPC_PORT:-4317}:4317
+      - 127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318
+    depends_on:
+      langfuse-web:
+        condition: service_healthy
+
+  # --- Trace store: self-hosted Langfuse ---------------------------------------------------
+  langfuse-web:
+    image: docker.io/langfuse/langfuse:${LANGFUSE_TAG:-4.100.0}
+    restart: unless-stopped
+    depends_on: *langfuse-depends
+    ports:
+      - 127.0.0.1:${LANGFUSE_PORT:-3300}:3000
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?run make env}
+      # Headless first run: one org, one project, one user, fixed API keys (from .env).
+      LANGFUSE_INIT_ORG_ID: observatory
+      LANGFUSE_INIT_ORG_NAME: Observatory
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_PROJECT_ID}
+      LANGFUSE_INIT_PROJECT_NAME: agents
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?run make env}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_USER_EMAIL:-admin@observatory.local}
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_USER_PASSWORD:?run make env}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://$(hostname):3000/api/public/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+
+  langfuse-worker:
+    image: docker.io/langfuse/langfuse-worker:${LANGFUSE_TAG:-4.100.0}
+    restart: unless-stopped
+    depends_on: *langfuse-depends
+    environment:
+      <<: *langfuse-env
+
+  postgres:
+    image: docker.io/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:26.3.62.3
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # S3-compatible object store for Langfuse's event and media uploads. Upstream Langfuse uses
+  # MinIO; RustFS (Apache-2.0) speaks the same API and is published on Docker Hub.
+  minio:
+    image: docker.io/rustfs/rustfs:${RUSTFS_TAG:-1.0.7}
+    restart: unless-stopped
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_ACCESS_KEY: minio
+      RUSTFS_SECRET_KEY: ${MINIO_PASSWORD}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # One-shot: create the bucket Langfuse writes to.
+  minio-init:
+    image: docker.io/amazon/aws-cli:${AWSCLI_TAG:-2.44.2}
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: minio
+      AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD}
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["sh", "-c"]
+    command:
+      - aws --endpoint-url http://minio:9000 s3api head-bucket --bucket langfuse
+        || aws --endpoint-url http://minio:9000 s3 mb s3://langfuse
+
+  redis:
+    image: docker.io/redis:7
+    restart: unless-stopped
+    command: --requirepass ${REDIS_PASSWORD} --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  # --- Metrics and dashboards --------------------------------------------------------------
+  prometheus:
+    image: docker.io/prom/prometheus:${PROMETHEUS_TAG:-v3.17.0}
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=30d"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    image: docker.io/grafana/grafana:${GRAFANA_TAG:-13.4.0}
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?run make env}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - 127.0.0.1:${GRAFANA_PORT:-3400}:3000
+
+  # --- Local models ------------------------------------------------------------------------
+  # On a Mac, run Ollama natively (it uses the GPU; Docker on macOS cannot), and the apps and
+  # judges reach it at http://localhost:11434. On Linux or in CI: `make up PROFILES=ollama`.
+  ollama:
+    profiles: ["ollama"]
+    image: docker.io/ollama/ollama:${OLLAMA_TAG:-0.40.23}
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - 127.0.0.1:11434:11434
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  clickhouse_logs:
+  minio_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  ollama_data:

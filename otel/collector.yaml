@@ -1,0 +1,145 @@
+# OpenTelemetry Collector for the observatory.
+#
+# Two trace pipelines joined by a forward connector:
+#   traces/ingest  every span: memory limit -> PII redaction -> span metrics + forward
+#   traces/store   tail sampling (keep every error and low-confidence run, a share of the rest)
+#                  -> batch -> Langfuse over OTLP/HTTP
+# Span metrics are computed before sampling, so rates and latencies in Grafana count every run,
+# not only the ones kept in Langfuse.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 100
+
+  # Mask personal data in attribute values before anything is stored. Prompts and completions
+  # travel as span attributes (gen_ai.prompt, gen_ai.completion, gen_ai.input.messages, ...),
+  # so this covers message text as well as metadata. Matching parts of a value are replaced.
+  redaction/pii:
+    allow_all_keys: true
+    redact_all_types: true
+    blocked_key_patterns:
+      - "(?i).*(api[_-]?key|secret|password|authorization|token).*"
+    # Keys the observatory owns or that never hold free text: left untouched so counting,
+    # sampling and cost stay exact (token counts would otherwise be read as card numbers).
+    ignored_key_patterns:
+      - "^gen_ai\\.usage\\..*"
+      - "^gen_ai\\.(request|response)\\.model$"
+      - "^gen_ai\\.(operation|provider)\\.name$"
+      - "^gen_ai\\.system$"
+      - "^observatory\\..*"
+    blocked_values:
+      - "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"          # email address
+      - "\\b(?:\\d[ -]?){13,19}\\b"                               # payment card number
+      - "\\bGB\\d{2}\\s?[A-Z]{4}(?:\\s?\\d){14}\\b"                # UK IBAN
+      - "\\b\\d{2}-\\d{2}-\\d{2}\\b"                               # UK sort code
+      - "(?:\\+44\\s?7\\d{3}|\\b07\\d{3})\\s?\\d{3}\\s?\\d{3}\\b"  # UK mobile number
+      - "\\b[A-CEGHJ-PR-TW-Z]{2}\\s?\\d{2}\\s?\\d{2}\\s?\\d{2}\\s?[A-D]\\b"  # National Insurance number
+    summary: info
+
+  tail_sampling:
+    decision_wait: 15s
+    num_traces: 50000
+    expected_new_traces_per_sec: 50
+    policies:
+      # Smoke tests and failure drills set this so their traces are always stored.
+      - name: keep-forced
+        type: ottl_condition
+        ottl_condition:
+          error_mode: ignore
+          span:
+            - 'span.attributes["observatory.force_keep"] == true'
+      - name: keep-errors
+        type: status_code
+        status_code: {status_codes: [ERROR]}
+      - name: keep-low-confidence
+        type: ottl_condition
+        ottl_condition:
+          error_mode: ignore
+          span:
+            - 'span.attributes["observatory.confidence"] < ${env:LOW_CONFIDENCE_BELOW}'
+      - name: keep-rejected-answers
+        type: ottl_condition
+        ottl_condition:
+          error_mode: ignore
+          span:
+            - 'span.attributes["observatory.outcome"] == "rejected"'
+      - name: sample-the-rest
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: ${env:SAMPLE_PERCENT}
+
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+
+connectors:
+  forward:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [100ms, 250ms, 500ms, 1s, 2s, 5s, 10s, 30s, 60s, 120s]
+    dimensions:
+      - name: gen_ai.operation.name
+      - name: gen_ai.request.model
+      - name: gen_ai.tool.name
+      - name: observatory.app_version
+    exemplars:
+      enabled: true
+    metrics_flush_interval: 15s
+
+exporters:
+  otlphttp/langfuse:
+    endpoint: ${env:LANGFUSE_OTLP_ENDPOINT}
+    headers:
+      Authorization: "Bearer ${env:LANGFUSE_SECRET_KEY}"
+      langfuse-project-id: ${env:LANGFUSE_PROJECT_ID}
+      x-langfuse-ingestion-version: "4"
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 120s
+    sending_queue:
+      enabled: true
+      queue_size: 5000
+
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: observatory
+    resource_to_telemetry_conversion:
+      enabled: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces/ingest:
+      receivers: [otlp]
+      processors: [memory_limiter, redaction/pii]
+      exporters: [spanmetrics, forward]
+    traces/store:
+      receivers: [forward]
+      processors: [tail_sampling, batch]
+      exporters: [otlphttp/langfuse]
+    metrics/spans:
+      receivers: [spanmetrics]
+      exporters: [prometheus]
